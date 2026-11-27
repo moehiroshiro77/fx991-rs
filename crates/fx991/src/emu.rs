@@ -450,6 +450,23 @@ impl Emu {
         &mut self,
         hook: &mut dyn FnMut(u32, &Regs, &mut fx991_bus::Bus) -> bool,
     ) -> TickOutcome {
+        self.step_with_bus_inner(hook, true)
+    }
+
+    /// Like [`Emu::step_with_bus`], but only consult the hook on an executable
+    /// instruction, not while the CPU is parked.
+    pub fn step_with_instruction_hook(
+        &mut self,
+        hook: fx991_chipset::PreExecute<'_>,
+    ) -> TickOutcome {
+        self.step_with_bus_inner(hook, false)
+    }
+
+    fn step_with_bus_inner(
+        &mut self,
+        hook: fx991_chipset::PreExecute<'_>,
+        hook_while_stopped: bool,
+    ) -> TickOutcome {
         let tick = self.ticks + 1;
         self.pending_hits.clear();
 
@@ -485,7 +502,11 @@ impl Emu {
                 let caller_stop = hook(pc, regs, bus);
                 stop || caller_stop
             };
-            self.chipset.tick(Some(&mut combined))
+            if hook_while_stopped {
+                self.chipset.tick(Some(&mut combined))
+            } else {
+                self.chipset.tick_with_instruction_hook(&mut combined)
+            }
         };
 
         self.ticks = tick;

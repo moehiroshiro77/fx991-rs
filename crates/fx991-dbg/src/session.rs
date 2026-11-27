@@ -29,7 +29,7 @@
 //!
 //! # Hooks are installed, not handed in
 //!
-//! Every run installs one hook on [`fx991::Emu::step_with_bus`] that consults the
+//! Every run installs one hook on [`fx991::Emu::step_with_instruction_hook`] that consults the
 //! breakpoints, the watches, and the trace.  A caller never writes a closure, so
 //! the precedence between "a breakpoint hit", "a watch fired", and "the budget ran
 //! out" is decided in one place rather than at each call site.
@@ -43,8 +43,10 @@
 //! a user concluding the debugger is broken when `sp` will not move.
 
 use fx991::{Emu, EmuSnapshot};
+use fx991_bus::Bus;
 use fx991_chipset::TickOutcome;
 use nxu8_asm::disasm::Insn;
+use nxu8_core::Regs;
 
 use crate::breakpoint::{Breakpoint, BreakpointId, Watch, WatchId, WatchKind};
 use crate::condition::{Context, Expr};
@@ -146,14 +148,21 @@ pub struct Debugger {
     /// bus's overlay list; see [`crate::patch`].
     patches: Vec<Patch>,
     trace: Option<TraceRing>,
-    /// A pending temporary breakpoint, used by `step_over`, `step_out` and
-    /// `run_to`.  All three want the same thing -- stop when the PC reaches this
-    /// address -- and the caller reads [`Debugger::stepped`] to tell that apart from
-    /// a user breakpoint, so the reason it was set does not need recording.
-    temporary: Option<u32>,
-    /// Set when a temporary breakpoint fires, so the caller can tell a step
-    /// completion from a user breakpoint.
-    stepped: bool,
+    /// A stopped visit that has already been checked for execution breakpoints.
+    resume_at: Option<(u32, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum Execution {
+    Run { target: Option<u32> },
+    Step { detect_call: bool },
+    IgnoreStops,
+}
+
+struct Tick {
+    outcome: TickOutcome,
+    stop: Option<StopReason>,
+    is_call: bool,
 }
 
 impl Default for Debugger {
@@ -175,8 +184,7 @@ impl Debugger {
             snapshots: Snapshots::new(),
             patches: Vec::new(),
             trace: None,
-            temporary: None,
-            stepped: false,
+            resume_at: None,
         }
     }
 
@@ -327,6 +335,8 @@ impl Debugger {
             return false;
         };
         emu.restore(&state);
+        self.resume_at = None;
+        emu.chipset.bus.discard_watch_hits();
         self.refresh_patches(emu);
         true
     }
@@ -453,13 +463,7 @@ impl Debugger {
     /// Returns [`StopReason::Stopped`] without executing anything when the machine
     /// is parked, which is the honest answer: a tick in that state does nothing.
     pub fn step(&mut self, emu: &mut Emu) -> StopReason {
-        self.stepped = false;
-        let outcome = self.tick(emu);
-        match outcome {
-            TickOutcome::Stopped => StopReason::Stopped,
-            TickOutcome::Suppressed => self.suppressed_reason(emu),
-            _ => StopReason::Paused,
-        }
+        Self::step_reason(self.tick(emu, Execution::Step { detect_call: false }))
     }
 
     /// Step over a call: run to the instruction after it.
@@ -471,34 +475,30 @@ impl Debugger {
     /// Not meaningful on a ROP chain: a gadget ends in `POP PC`, which does not use
     /// the link register at all, so there is no return address to stop at.
     pub fn step_over(&mut self, emu: &mut Emu, budget: u64) -> StopReason {
-        let pc = emu.pc();
-        let bytes = self.decode(emu, pc);
-        if !bytes.is_some_and(|insn| insn.is_call) {
-            return self.step(emu);
+        if budget == 0 {
+            return Self::spent_budget(emu, budget);
+        }
+        let first = self.tick(emu, Execution::Step { detect_call: true });
+        if !first.is_call
+            || !matches!(first.outcome, TickOutcome::Executed(_))
+            || first.stop.is_some()
+        {
+            return Self::step_reason(first);
         }
 
-        // `BL` writes LR before jumping, so read it after the call executes.
-        self.tick(emu);
-        let return_address =
-            ((emu.chipset.cpu.regs.lcsr() as u32) << 16) | emu.chipset.cpu.regs.lr() as u32;
-        self.temporary = Some(return_address);
-        self.run(emu, budget)
+        self.run_until_stop(emu, budget, 1, Some(Self::return_address(emu)))
     }
 
     /// Run until the current call returns.
     ///
     /// Uses the link register, so this is meaningful only inside a `BL`-style call.
     pub fn step_out(&mut self, emu: &mut Emu, budget: u64) -> StopReason {
-        let return_address =
-            ((emu.chipset.cpu.regs.lcsr() as u32) << 16) | emu.chipset.cpu.regs.lr() as u32;
-        self.temporary = Some(return_address);
-        self.run(emu, budget)
+        self.run_to(emu, Self::return_address(emu), budget)
     }
 
     /// Run until the PC reaches an address, or the budget is spent.
     pub fn run_to(&mut self, emu: &mut Emu, address: u32, budget: u64) -> StopReason {
-        self.temporary = Some(address);
-        self.run(emu, budget)
+        self.run_until_stop(emu, budget, 0, Some(address))
     }
 
     /// Run until a breakpoint or watch fires, or the budget is spent.
@@ -515,33 +515,35 @@ impl Debugger {
     /// parked machine immediately: one step that executed nothing is always worth
     /// saying, whereas "continue" on a sleeping calculator means "wait for it".
     pub fn run(&mut self, emu: &mut Emu, budget: u64) -> StopReason {
-        self.stepped = false;
-        let mut executed = false;
-        for _ in 0..budget {
-            // A breakpoint fires on arrival, before the instruction runs.
-            if let Some(reason) = self.breakpoints_at(emu) {
+        self.run_until_stop(emu, budget, 0, None)
+    }
+
+    fn run_until_stop(
+        &mut self,
+        emu: &mut Emu,
+        budget: u64,
+        already_executed: u64,
+        target: Option<u32>,
+    ) -> StopReason {
+        let mut executed = already_executed != 0;
+        for _ in already_executed..budget {
+            let tick = self.tick(emu, Execution::Run { target });
+            if let Some(reason) = tick.stop {
                 return reason;
             }
-            let address_before = emu.pc();
-            let outcome = self.tick(emu);
-            if !matches!(outcome, TickOutcome::Stopped) {
-                executed = true;
-            }
-
-            // A data watch fires after the access, so the report can name the
-            // instruction that made it.
-            if let Some(reason) = self.watches_hit(emu, address_before) {
-                return reason;
-            }
-
-            if self.stepped {
-                self.stepped = false;
-                return StopReason::Paused;
-            }
+            executed |= matches!(
+                tick.outcome,
+                TickOutcome::Executed(_) | TickOutcome::Skipped
+            );
         }
-        if !executed {
-            return StopReason::Stopped;
+        if executed || budget == 0 {
+            Self::spent_budget(emu, budget)
+        } else {
+            StopReason::Stopped
         }
+    }
+
+    fn spent_budget(emu: &Emu, budget: u64) -> StopReason {
         StopReason::Budget {
             budget,
             at: emu.pc(),
@@ -551,22 +553,83 @@ impl Debugger {
     /// Run a budget without consulting any breakpoint, for "let it settle" steps.
     pub fn run_uninterrupted(&mut self, emu: &mut Emu, budget: u64) {
         for _ in 0..budget {
-            self.tick(emu);
+            self.tick(emu, Execution::IgnoreStops);
         }
     }
 
     // ------------------------------------------------------------------ internals
 
-    /// One tick, with the trace recorded.
-    fn tick(&mut self, emu: &mut Emu) -> TickOutcome {
-        let address = emu.pc();
-        // The registers are sampled around the instruction so the trace can say
-        // what *this* instruction changed rather than comparing entries.
-        let before = emu.chipset.cpu.regs.r;
-        let outcome = emu.step();
+    fn return_address(emu: &Emu) -> u32 {
+        let regs = &emu.chipset.cpu.regs;
+        ((regs.lcsr() as u32) << 16) | regs.lr() as u32
+    }
+
+    fn step_reason(tick: Tick) -> StopReason {
+        tick.stop.unwrap_or(match tick.outcome {
+            TickOutcome::Stopped => StopReason::Stopped,
+            _ => StopReason::Paused,
+        })
+    }
+
+    /// Use the same instruction boundary for stops, watch attribution and traces.
+    fn tick(&mut self, emu: &mut Emu, execution: Execution) -> Tick {
+        let tracing = self.trace.is_some();
+        let watching = !self.watches.is_empty();
+        let mut address = emu.pc();
+        let mut before = [0; 16];
+        let mut stop = None;
+        let mut is_call = false;
+        let tick = emu.ticks;
+        let outcome = emu.step_with_instruction_hook(&mut |pc, regs, bus| {
+            address = pc;
+            if tracing {
+                before = regs.r;
+            }
+            let resumed = self.resume_at.take() == Some((pc, tick));
+            match execution {
+                Execution::Run { target } if target == Some(pc) => {
+                    stop = Some(StopReason::Paused);
+                    if resumed {
+                        self.resume_at = Some((pc, tick + 1));
+                    }
+                }
+                Execution::Run { .. } if !resumed => {
+                    stop = self.breakpoints_at(pc, regs, bus, tick);
+                    if stop.is_some() {
+                        self.resume_at = Some((pc, tick + 1));
+                    }
+                }
+                Execution::Step { detect_call: true } => {
+                    let mut read = |at: u32| bus.read_code_quiet(at);
+                    is_call = nxu8_asm::disasm::disassemble_one(&mut read, pc).is_call;
+                }
+                _ => {}
+            }
+            if watching {
+                bus.discard_watch_hits();
+            }
+            stop.is_some()
+        });
+
+        if outcome == TickOutcome::Stopped && self.resume_at == Some((emu.pc(), tick)) {
+            self.resume_at = Some((emu.pc(), emu.ticks));
+        }
+
+        if watching {
+            if matches!(outcome, TickOutcome::Executed(_) | TickOutcome::Skipped)
+                && !matches!(execution, Execution::IgnoreStops)
+            {
+                stop = self.watches_hit(emu, address);
+            } else {
+                emu.chipset.bus.discard_watch_hits();
+            }
+        }
 
         if let Some(trace) = self.trace.as_mut() {
-            let after = emu.chipset.cpu.regs.r;
+            let after = &emu.chipset.cpu.regs.r;
+            if outcome == TickOutcome::Stopped {
+                before = *after;
+            }
             let handler = match outcome {
                 TickOutcome::Executed(name) => Some(name),
                 _ => None,
@@ -576,99 +639,73 @@ impl Debugger {
                 pc: address,
                 handler,
                 registers_before: &before,
-                registers_after: &after,
+                registers_after: after,
                 sp: emu.chipset.cpu.regs.sp,
                 psw: emu.chipset.cpu.regs.psw(),
             });
         }
-        outcome
-    }
-
-    /// The reason the instruction was suppressed, if a breakpoint or the
-    /// temporary one asked for it.
-    fn suppressed_reason(&mut self, emu: &Emu) -> StopReason {
-        if let Some(reason) = self.temporary_at(emu.pc()) {
-            return reason;
+        if stop.is_none()
+            && outcome == TickOutcome::Suppressed
+            && !matches!(execution, Execution::IgnoreStops)
+        {
+            // Emu's older scripting breakpoints can also suppress an instruction.
+            stop = Some(StopReason::Breakpoint {
+                id: BreakpointId(0),
+                address,
+            });
         }
-        StopReason::Breakpoint {
-            id: BreakpointId(0),
-            address: emu.pc(),
+        Tick {
+            outcome,
+            stop,
+            is_call,
         }
     }
 
     /// Whether a breakpoint matches the current PC, updating counters.
-    fn breakpoints_at(&mut self, emu: &mut Emu) -> Option<StopReason> {
-        let pc = emu.pc();
-
-        if let Some(reason) = self.temporary_at(pc) {
-            return Some(reason);
-        }
-
-        // The breakpoint list is taken out for the duration: a condition needs the
-        // machine borrowed mutably, so walking the list in place would borrow
-        // `self` twice.
-        let mut breakpoints = std::mem::take(&mut self.breakpoints);
-        let mut triggered: Option<(BreakpointId, bool)> = None;
-        for (id, breakpoint) in breakpoints.iter_mut() {
+    fn breakpoints_at(
+        &mut self,
+        pc: u32,
+        regs: &Regs,
+        bus: &mut Bus,
+        tick: u64,
+    ) -> Option<StopReason> {
+        let mut stopping = None;
+        for (id, breakpoint) in &mut self.breakpoints {
             if !breakpoint.enabled || !breakpoint.matches(pc) {
                 continue;
             }
             let hits = breakpoint.hits;
-            // Borrowed, not cloned: `Expr` is a boxed tree, so a clone here would
-            // walk and re-allocate it on every arrival at every conditional
-            // breakpoint.  The breakpoint list is already out of `self`, and
-            // `evaluate` takes the machine separately, so the two borrows are
-            // disjoint.
             let matches_condition = match &breakpoint.condition {
                 None => true,
-                Some(condition) => self.evaluate(condition, emu, hits),
+                Some(condition) => Self::evaluate(condition, regs, bus, hits),
             };
             breakpoint.hits += 1;
             if !matches_condition {
                 continue;
             }
-            if breakpoint.once {
-                breakpoint.enabled = false;
+            if breakpoint.stops() {
+                if stopping.is_none() {
+                    stopping = Some(*id);
+                    breakpoint.stops += 1;
+                    if breakpoint.once {
+                        breakpoint.enabled = false;
+                    }
+                }
+            } else {
+                if breakpoint.once {
+                    breakpoint.enabled = false;
+                }
+                if self.log.len() < self.log_limit {
+                    self.log.push((*id, tick, pc));
+                }
             }
-            let stops = breakpoint.stops();
-            if stops {
-                breakpoint.stops += 1;
-            }
-            triggered = Some((*id, stops));
-            break;
         }
-        self.breakpoints = breakpoints;
-
-        let (id, stops) = triggered?;
-        if !stops {
-            // A logging breakpoint records and lets the machine continue.
-            let tick = emu.ticks;
-            if self.log.len() < self.log_limit {
-                self.log.push((id, tick, pc));
-            }
-            return None;
-        }
-        Some(StopReason::Breakpoint { id, address: pc })
+        stopping.map(|id| StopReason::Breakpoint { id, address: pc })
     }
 
     /// Evaluate a condition against the machine.
-    fn evaluate(&mut self, condition: &Expr, emu: &mut Emu, hits: u64) -> bool {
-        let mut context = Context {
-            regs: &emu.chipset.cpu.regs,
-            bus: &mut emu.chipset.bus,
-            hits,
-        };
-        condition.eval(&mut context)
-    }
-
-    /// Whether a pending temporary breakpoint is at `pc`.
-    fn temporary_at(&mut self, pc: u32) -> Option<StopReason> {
-        if self.temporary? != pc {
-            return None;
-        }
-        self.temporary = None;
-        self.stepped = true;
-        Some(StopReason::Paused)
+    fn evaluate(condition: &Expr, regs: &Regs, bus: &mut Bus, hits: u64) -> bool {
+        condition.eval(&mut Context { regs, bus, hits })
     }
 
     /// Whether a watch fired on the tick that just ran.
@@ -686,11 +723,7 @@ impl Debugger {
                 hit.kind,
                 fx991_bus::Access::Write | fx991_bus::Access::SfrWrite
             );
-            // The watch list is taken out for the duration for the same reason the
-            // breakpoint list is: a condition borrows the machine mutably.
-            let mut watches = std::mem::take(&mut self.watches);
-            let mut matched: Option<WatchId> = None;
-            for (id, watch) in watches.iter_mut() {
+            for (id, watch) in &mut self.watches {
                 if !watch.enabled || watch.address != hit.address {
                     continue;
                 }
@@ -704,24 +737,22 @@ impl Debugger {
                     continue;
                 }
                 let count = watch.hits;
-                // Borrowed for the same reason as the breakpoint condition above.
                 let condition_holds = match &watch.condition {
                     None => true,
-                    Some(condition) => self.evaluate(condition, emu, count),
+                    Some(condition) => Self::evaluate(
+                        condition,
+                        &emu.chipset.cpu.regs,
+                        &mut emu.chipset.bus,
+                        count,
+                    ),
                 };
                 watch.hits += 1;
                 if !condition_holds {
                     continue;
                 }
                 watch.stops += 1;
-                matched = Some(*id);
-                break;
-            }
-            self.watches = watches;
-
-            if let Some(id) = matched {
                 return Some(StopReason::Watch {
-                    id,
+                    id: *id,
                     address: hit.address,
                     write,
                     value: hit.value,
@@ -730,12 +761,6 @@ impl Debugger {
             }
         }
         None
-    }
-
-    /// Decode the instruction at an address, for step-over's call test.
-    fn decode(&mut self, emu: &mut Emu, address: u32) -> Option<nxu8_asm::disasm::Insn> {
-        let mut read = |at: u32| emu.chipset.bus.read_code_quiet(at);
-        Some(nxu8_asm::disasm::disassemble_one(&mut read, address))
     }
 
     /// Disassemble `count` instructions from an address, for a view.
@@ -892,6 +917,92 @@ mod tests {
         assert_eq!(emu.pc(), 0x1_0002, "stopped AT the breakpoint");
         assert_eq!(emu.reg(0), 0x11, "the first instruction ran");
         assert_eq!(emu.reg(1), 0x00, "the second did not");
+    }
+
+    #[test]
+    fn continuing_executes_the_stopped_visit_but_breaks_on_the_next_visit() {
+        let mut program = asm::mov_r_imm(0, 0x11).to_vec();
+        program.extend_from_slice(&asm::bc(14, -2));
+        let mut emu = scratch(&program);
+        let mut debugger = Debugger::new();
+        let id = debugger.add_breakpoint_at(0x1_0000);
+        let expected = StopReason::Breakpoint {
+            id,
+            address: 0x1_0000,
+        };
+        assert_eq!(debugger.run(&mut emu, 3), expected);
+        assert_eq!(emu.reg(0), 0);
+        assert_eq!(debugger.run(&mut emu, 3), expected);
+        assert_eq!(emu.reg(0), 0x11);
+        assert_eq!(debugger.breakpoint(id).unwrap().hits, 2);
+    }
+
+    #[test]
+    fn a_visit_reached_outside_the_debugger_is_not_a_resume() {
+        let mut program = asm::mov_r_imm(0, 0x11).to_vec();
+        program.extend_from_slice(&asm::bc(14, -2));
+        let mut emu = scratch(&program);
+        let mut debugger = Debugger::new();
+        let id = debugger.add_breakpoint_at(0x1_0000);
+        let expected = StopReason::Breakpoint {
+            id,
+            address: 0x1_0000,
+        };
+        assert_eq!(debugger.run(&mut emu, 1), expected);
+        emu.run(2);
+        assert_eq!(emu.pc(), 0x1_0000);
+        assert_eq!(debugger.run(&mut emu, 1), expected);
+    }
+
+    #[test]
+    fn logging_and_stopping_breakpoints_see_the_same_arrival() {
+        let mut emu = scratch(&short_program());
+        let mut debugger = Debugger::new();
+        let log_a = debugger.add_breakpoint(Breakpoint::physical(0x1_0000).log_only());
+        let id = debugger.add_breakpoint_at(0x1_0000);
+        let later = debugger.add_breakpoint_at(0x1_0000);
+        let log_b = debugger.add_breakpoint(Breakpoint::physical(0x1_0000).log_only());
+
+        assert_eq!(
+            debugger.run(&mut emu, 1),
+            StopReason::Breakpoint {
+                id,
+                address: 0x1_0000
+            }
+        );
+        assert_eq!(debugger.breakpoint(later).unwrap().stops, 0);
+        assert_eq!(
+            debugger.log(),
+            &[(log_a, 0, 0x1_0000), (log_b, 0, 0x1_0000)]
+        );
+        assert!(matches!(
+            debugger.run(&mut emu, 1),
+            StopReason::Budget { .. }
+        ));
+        assert_eq!(debugger.log().len(), 2);
+    }
+
+    #[test]
+    fn the_reset_entry_can_stop_before_its_first_instruction() {
+        let mut rom = vec![0; 0x4_0000];
+        rom[2..4].copy_from_slice(&0x100u16.to_le_bytes());
+        rom[0x100..0x102].copy_from_slice(&asm::mov_r_imm(0, 0x66));
+        let mut emu = Emu::from_rom(rom);
+        let mut debugger = Debugger::new();
+        let stale = debugger.add_breakpoint(Breakpoint::physical(emu.pc()));
+        let id = debugger.add_breakpoint(Breakpoint::physical(0x100));
+
+        assert_eq!(
+            debugger.run(&mut emu, 1),
+            StopReason::Breakpoint { id, address: 0x100 }
+        );
+        assert_eq!(debugger.breakpoint(stale).unwrap().hits, 0);
+        assert_eq!(emu.reg(0), 0);
+        assert!(matches!(
+            debugger.run(&mut emu, 1),
+            StopReason::Budget { .. }
+        ));
+        assert_eq!(emu.reg(0), 0x66);
     }
 
     #[test]
@@ -1059,6 +1170,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_expired_or_interrupted_run_to_does_not_leak_its_target() {
+        for interrupted in [false, true] {
+            let mut emu = scratch(&short_program());
+            let mut debugger = Debugger::new();
+            if interrupted {
+                debugger.add_breakpoint_at(0x1_0002);
+                assert!(debugger.run_to(&mut emu, 0x1_0004, 5).is_breakpoint());
+            } else {
+                assert!(matches!(
+                    debugger.run_to(&mut emu, 0x1_0004, 1),
+                    StopReason::Budget { .. }
+                ));
+            }
+            assert!(matches!(
+                debugger.run(&mut emu, 2),
+                StopReason::Budget { .. }
+            ));
+            assert_eq!(emu.reg(2), 0x33);
+        }
+    }
+
     /// A program with a call: the caller at `0x10000`, the callee at `0x10100`.
     ///
     /// `BL` is four bytes with its long immediate, so the instruction after the
@@ -1193,6 +1326,32 @@ mod tests {
         }
         assert_eq!(emu.reg(1), 0x00, "it stopped after the store, before this");
         assert_eq!(debugger.watch(id).unwrap().hits, 1);
+    }
+
+    #[test]
+    fn only_the_guest_instructions_own_access_can_stop_a_step() {
+        let mut program = asm::st_r_ea(0).to_vec();
+        program.extend_from_slice(&asm::NOP);
+        program.extend_from_slice(&asm::st_r_ea(0));
+        let mut emu = scratch(&program);
+        emu.chipset.cpu.regs.ea = 0xD180;
+        emu.set_reg(0, 0x77);
+        let mut debugger = Debugger::new();
+        let id = debugger.add_watch(&mut emu, Watch::new(0xD180, WatchKind::Write));
+        debugger.run_uninterrupted(&mut emu, 1);
+        emu.poke(0xD180, 0x55);
+        assert_eq!(debugger.step(&mut emu), StopReason::Paused);
+        assert_eq!(debugger.watch(id).unwrap().hits, 0);
+        assert_eq!(
+            debugger.step(&mut emu),
+            StopReason::Watch {
+                id,
+                address: 0xD180,
+                write: true,
+                value: 0x77,
+                at: 0x1_0004
+            }
+        );
     }
 
     #[test]

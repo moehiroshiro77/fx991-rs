@@ -112,11 +112,12 @@ impl DebugSession {
         self.ui.focus()
     }
 
-    /// Take the font back out, for a front end closing the window.
-    pub fn take_font(&mut self) -> fx991_dbgui::FontSet {
-        self.ui
-            .take_font()
-            .expect("a session is only built with a font")
+    /// Hold the session while its window is closed.
+    pub fn suspend(&mut self) {
+        if self.state == RunState::Running {
+            self.state = RunState::Paused;
+            self.stop = Some(StopReason::Paused);
+        }
     }
 
     /// Handle a key press, in a frame of `width` x `height`.
@@ -152,7 +153,7 @@ impl DebugSession {
                     .scroll(emu, &mut self.debugger, width, height, panel, rows);
             }
             Key::Leave => {
-                self.state = RunState::Paused;
+                self.suspend();
             }
         }
     }

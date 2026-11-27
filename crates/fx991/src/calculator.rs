@@ -60,6 +60,37 @@ impl std::fmt::Display for NotReady {
 
 impl std::error::Error for NotReady {}
 
+/// Why a calculator expression did not produce a decimal result.
+#[derive(Debug)]
+pub enum EvalError {
+    /// An input key was not accepted.
+    Input(NotReady),
+    /// EXE was accepted, but the firmware did not commit a new answer.
+    NoAnswer,
+    /// The firmware committed an answer that cannot be decoded.
+    InvalidAnswer(variable::VariableError),
+}
+
+impl std::fmt::Display for EvalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(err) => err.fmt(f),
+            Self::NoAnswer => f.write_str("the firmware did not produce an answer"),
+            Self::InvalidAnswer(err) => write!(f, "cannot decode the firmware answer: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for EvalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Input(err) => Some(err),
+            Self::InvalidAnswer(err) => Some(err),
+            Self::NoAnswer => None,
+        }
+    }
+}
+
 /// Default boot budget: the ROM needs ~456k ticks to reach its key-wait loop, and
 /// that number moves a little with RAM contents, so leave plenty of headroom.
 pub const DEFAULT_BOOT_BUDGET: u64 = 8_000_000;
@@ -298,9 +329,20 @@ impl Calculator {
     ///
     /// The expression must use key names, so `"1+2*3"` works but `"sin(1)"` needs
     /// the `sin` key spelled out.
-    pub fn eval(&mut self, expression: &str) -> Result<String, NotReady> {
-        self.press(expression)?;
-        self.tap("EXE")?;
-        Ok(self.answer_text())
+    pub fn eval(&mut self, expression: &str) -> Result<String, EvalError> {
+        self.press(expression).map_err(EvalError::Input)?;
+        // VerF writes Ans on success, even if its bytes did not change. Error
+        // screens leave the previous answer untouched.
+        let probe = fx991_bus::RamWriteProbe::new(address::VARIABLE_ANS);
+        let previous = self.emu.chipset.bus.replace_ram_write_probe(Some(probe));
+        let accepted = self.tap("EXE");
+        let observed = self.emu.chipset.bus.replace_ram_write_probe(previous);
+        accepted.map_err(EvalError::Input)?;
+        if !observed.is_some_and(|probe| probe.was_written()) {
+            return Err(EvalError::NoAnswer);
+        }
+        variable::decode(&self.answer_bytes())
+            .map(|decoded| decoded.text)
+            .map_err(EvalError::InvalidAnswer)
     }
 }

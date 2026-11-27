@@ -279,6 +279,27 @@ pub struct BusSnapshot {
     pub fault_log: Vec<AccessFault>,
 }
 
+/// A short-lived observation of one RAM byte written by a guest instruction.
+pub struct RamWriteProbe {
+    address: u32,
+    written: bool,
+}
+
+impl RamWriteProbe {
+    /// Observe writes to `address`, including writes that leave its value unchanged.
+    pub fn new(address: u32) -> Self {
+        Self {
+            address,
+            written: false,
+        }
+    }
+
+    /// Whether the guest wrote to the address while this probe was installed.
+    pub fn was_written(&self) -> bool {
+        self.written
+    }
+}
+
 /// The data space.
 pub struct Bus {
     rom: Rom,
@@ -295,6 +316,8 @@ pub struct Bus {
     watch_hits: Vec<WatchHit>,
     /// Every match, including ones past the buffer limit.
     watch_hit_count: u64,
+    ram_write_probe: Option<RamWriteProbe>,
+    in_instruction: bool,
 
     /// While set, accesses are neither recorded as faults nor reported to
     /// watches.  A debugger reading memory must not look like the guest reading
@@ -320,6 +343,8 @@ impl Bus {
             watches: Vec::new(),
             watch_hits: Vec::new(),
             watch_hit_count: 0,
+            ram_write_probe: None,
+            in_instruction: false,
             quiet: false,
             fault_count: 0,
             last_fault: None,
@@ -396,6 +421,27 @@ impl Bus {
     /// Take the hits recorded since the last call.
     pub fn take_watch_hits(&mut self) -> Vec<WatchHit> {
         std::mem::take(&mut self.watch_hits)
+    }
+
+    /// Discard buffered watch hits without resetting their cumulative count.
+    pub fn discard_watch_hits(&mut self) {
+        self.watch_hits.clear();
+    }
+
+    /// Install a RAM write probe, returning the previous one so it can be restored.
+    pub fn replace_ram_write_probe(
+        &mut self,
+        probe: Option<RamWriteProbe>,
+    ) -> Option<RamWriteProbe> {
+        std::mem::replace(&mut self.ram_write_probe, probe)
+    }
+
+    /// Run the CPU's memory accesses, distinguishing them from host accesses.
+    pub fn with_instruction<T>(&mut self, execute: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.in_instruction, true);
+        let output = execute(self);
+        self.in_instruction = previous;
+        output
     }
 
     /// The hits recorded since the last drain, without removing them.
@@ -617,6 +663,9 @@ impl Bus {
 
     fn write_data_plain(&mut self, address: u32, value: u8) {
         if (RAM_BASE..RAM_BASE + RAM_SIZE).contains(&address) {
+            if let Some(probe) = &mut self.ram_write_probe {
+                probe.written |= self.in_instruction && probe.address == address;
+            }
             self.ram[(address - RAM_BASE) as usize] = value;
             return;
         }

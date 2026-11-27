@@ -175,6 +175,25 @@ fn arithmetic_answers_are_correct() {
 }
 
 #[test]
+fn evaluation_requires_a_new_firmware_answer_not_a_new_value() {
+    let mut calculator = Calculator::from_rom(rom_or_skip!()).expect("boot");
+    assert_eq!(calculator.eval("2-2").expect("valid zero"), "0");
+    calculator.tap("AC").expect("clear");
+    assert_eq!(calculator.eval("1+2").expect("first answer"), "3");
+    calculator.tap("AC").expect("clear");
+    assert_eq!(calculator.eval("1+2").expect("same answer"), "3");
+
+    for expression in ["1/0", "1+"] {
+        calculator.tap("AC").expect("clear");
+        assert!(matches!(
+            calculator.eval(expression),
+            Err(fx991::EvalError::NoAnswer)
+        ));
+        assert_eq!(calculator.answer_text(), "3", "Ans was left alone");
+    }
+}
+
+#[test]
 fn ans_is_also_readable_by_variable_name() {
     let mut calculator = Calculator::from_rom(rom_or_skip!()).expect("boot");
     calculator.eval("1+2").expect("eval");

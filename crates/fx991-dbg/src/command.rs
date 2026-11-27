@@ -254,6 +254,9 @@ impl Session<'_> {
         for _ in 0..count {
             let reason = self.debugger.step(self.emu);
             self.report_step(&reason)?;
+            if reason.is_breakpoint() {
+                return Ok(CommandResult::Output(self.stop_text(&reason)));
+            }
         }
         Ok(CommandResult::Output(view::summary(self.emu)))
     }
@@ -262,6 +265,9 @@ impl Session<'_> {
     fn step_over(&mut self) -> Result<CommandResult> {
         let reason = self.debugger.step_over(self.emu, DEFAULT_BUDGET);
         self.report_step(&reason)?;
+        if reason != StopReason::Paused {
+            return Ok(CommandResult::Output(self.stop_text(&reason)));
+        }
         Ok(CommandResult::Output(view::summary(self.emu)))
     }
 
@@ -269,6 +275,9 @@ impl Session<'_> {
     fn step_out(&mut self) -> Result<CommandResult> {
         let reason = self.debugger.step_out(self.emu, DEFAULT_BUDGET);
         self.report_step(&reason)?;
+        if reason != StopReason::Paused {
+            return Ok(CommandResult::Output(self.stop_text(&reason)));
+        }
         Ok(CommandResult::Output(view::summary(self.emu)))
     }
 
@@ -951,8 +960,7 @@ impl Session<'_> {
             let ticks = settle.max(DEFAULT_SETTLE_TICKS);
             let stopped = self.run_settle(ticks);
             self.emu.chipset.keyboard.borrow_mut().release(Some(code));
-            let after = self.run_settle(ticks);
-            return Ok(stopped.or(after));
+            return Ok(stopped.or_else(|| self.run_settle(ticks)));
         }
 
         let accepted = self.run_to_accept_edge();
@@ -964,7 +972,7 @@ impl Session<'_> {
         // with the instructions.
         let stopped = self.run_settle(settle);
         self.emu.chipset.keyboard.borrow_mut().release(Some(code));
-        let after = self.run_settle(settle);
+        let stopped = stopped.or_else(|| self.run_settle(settle));
 
         if !accepted {
             return Err(CommandError::new(format!(
@@ -972,7 +980,7 @@ impl Session<'_> {
                  it is probably in a menu or a mode that ignores matrix keys"
             )));
         }
-        Ok(stopped.or(after))
+        Ok(stopped)
     }
 
     /// Let the machine run, reporting a breakpoint or watch that fired.
@@ -1139,36 +1147,16 @@ fn parse_bytes(text: &str) -> Result<Vec<u8>> {
 /// matched greedily against the key table, so `SHIFT` and `EXE` survive while
 /// `1+2` splits into three.
 ///
-/// The table is borrowed rather than rebuilt: a candidate is tested once per
-/// prefix length at every position, so constructing one here would allocate a
-/// fresh pair of maps per candidate.  Its longest name is the search bound, which
-/// is what makes every name reachable -- a fixed bound shorter than a name
-/// silently orphans it.
 fn tokenize_keys(table: &fx991_model::KeyTable, text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let remaining: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let longest = longest_key_name(table);
-    let mut index = 0;
-    while index < remaining.len() {
-        // Try the longest match first, so a multi-character name is not split.
-        let mut matched = None;
-        for length in (1..=(remaining.len() - index).min(longest)).rev() {
-            let candidate: String = remaining[index..index + length].iter().collect();
-            if table.by_name(&candidate).is_some() {
-                matched = Some(candidate);
-                break;
-            }
-        }
-        match matched {
-            Some(name) => {
-                index += name.chars().count();
-                out.push(name);
-            }
-            None => {
-                out.push(remaining[index].to_string());
-                index += 1;
-            }
-        }
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut remaining = compact.as_str();
+    while let Some(first) = remaining.chars().next() {
+        let name = table
+            .longest_name_prefix(remaining)
+            .unwrap_or(&remaining[..first.len_utf8()]);
+        out.push(name.to_owned());
+        remaining = &remaining[name.len()..];
     }
     out
 }
@@ -1228,17 +1216,6 @@ memory ([0xD180], [filter]), symbols (input, ans, filter, key_accepted, idle),
 and `hits`.  Operators: == != < <= > >= && || ! ( ).  Numbers: 10, 0x0A, 0Ah.
 "
     .to_string()
-}
-
-/// The longest name the key table defines.
-///
-/// The splitter tries ever-longer prefixes, so this is its bound.  It is a
-/// property of the table rather than a guess: `unnamed-53` and `reciprocal` are
-/// ten characters, and a hard-coded shorter limit would make those names
-/// unreachable from `keys` while `latch`, which does not go through the splitter,
-/// accepted them.
-fn longest_key_name(table: &fx991_model::KeyTable) -> usize {
-    table.names().map(str::len).max().unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -1789,11 +1766,6 @@ mod tests {
         // limit would be unreachable -- and `keys Backspace` and `latch Backspace`
         // would disagree about whether the name exists.
         let table = fx991_model::KeyTable::new();
-        let longest = longest_key_name(&table);
-        assert!(
-            longest >= 9,
-            "the table has names longer than eight: {longest}"
-        );
         for name in ["Backspace", "unnamed-53", "reciprocal"] {
             assert!(table.by_name(name).is_some(), "{name} is in the table");
             assert_eq!(

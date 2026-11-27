@@ -105,6 +105,8 @@ fn a_breakpoint_set_by_clicking_stops_the_machine() {
         .map(|(_, bp)| bp.address)
         .expect("the click armed a breakpoint");
 
+    // Dispatch reset before manually setting the instruction address.
+    harness.emu.step();
     // Put the machine exactly on the armed address and run: it must stop there
     // rather than run past.  This is the whole point of the click, and it is
     // independent of which row the window happened to be centred on.

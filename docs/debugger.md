@@ -138,7 +138,7 @@ Evaluating a condition reads memory through the side-effect-free path, so testin
 breakpoint does not itself add to the fault log or trip a watchpoint.  It also
 short-circuits, so `[x] != 0 && [y] != 0` does not read `y` when `x` is zero.
 
-## Four decisions worth knowing
+## Execution behavior
 
 **A parked machine is waited out by `continue`, and reported by `step`.**  The ROM
 parks in STOP as normal operation -- after every reset and once per key scan -- so
@@ -148,9 +148,14 @@ immediately, because one step that executed nothing is always worth saying.  A
 machine that will not wake is stuck by its own `SBYCON` write; `runmode run` leaves
 standby.
 
+**Continue passes the breakpoint it just stopped on.** A later visit to that
+address still stops. Logging breakpoints at the same address record the arrival
+even when a stopping breakpoint also matches.
+
 **A data watch stops after the access, not before.**  The instruction that wrote is
 the interesting one, so the report carries its PC.  Stopping before would name the
-previous instruction, which is never what was meant.
+previous instruction, which is never what was meant. Debugger commands such as
+`poke` are not reported as guest instructions.
 
 **A patch lives in the bus's overlay list and nowhere else.**  An overlay shadows
 both the code fetch and the data read at an address, and the ROM image on disk is

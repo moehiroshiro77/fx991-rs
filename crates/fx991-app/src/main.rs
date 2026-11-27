@@ -156,7 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(rom, skin, font, options.quarters);
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -248,7 +248,7 @@ struct CalculatorWindow {
     frame_size: (u32, u32),
 }
 
-/// The debugger window: the panels, their input, and the session.
+/// The debugger window's presentation resources, independent of the session.
 ///
 /// A second window rather than a mode on the first, so the calculator stays
 /// visible and clickable while a breakpoint is being set.  Debugging this ROM
@@ -258,7 +258,6 @@ struct CalculatorWindow {
 struct DebugWindow {
     window: Arc<Window>,
     gpu: Gpu,
-    session: DebugSession,
     /// Last cursor position, in this window's pixels.
     cursor: (f64, f64),
     /// The frame size this window's texture currently holds.
@@ -269,11 +268,8 @@ struct DebugWindow {
 struct App {
     rom: Vec<u8>,
     skin: fx991_ui::Skin,
-    /// The debugger's font, or `None` when the user has not supplied one.
-    ///
-    /// Held rather than consumed: the debugger window is opened on request, and
-    /// a second `F12` after closing it needs the font again.
-    font: Option<FontSet>,
+    /// The persistent debugger state, when the user has supplied a font.
+    debug_session: Option<DebugSession>,
     /// `None` means "fit the screen"; `Some` is an explicit user choice.
     /// In quarter steps.
     quarters: Option<u32>,
@@ -281,10 +277,7 @@ struct App {
     device: Option<GpuDevice>,
     /// The calculator, once the event loop has resumed.
     calculator: Option<CalculatorWindow>,
-    /// The debugger, once it has been opened.
-    ///
-    /// Kept across closing and reopening so breakpoints, scroll positions and
-    /// snapshots are not thrown away by a look at the calculator.
+    /// The debugger window, only while visible.
     debug: Option<DebugWindow>,
 }
 
@@ -298,7 +291,7 @@ impl App {
         Self {
             rom,
             skin,
-            font,
+            debug_session: font.map(|font| DebugSession::new(DebuggerUi::with_font(font))),
             quarters,
             device: None,
             calculator: None,
@@ -321,21 +314,20 @@ impl App {
         };
         // The font is loaded once, at startup; without one the panels cannot be
         // drawn, and saying so is better than a blank window.
-        let Some(font) = self.font.take() else {
+        let Some(session) = self.debug_session.as_ref() else {
             eprintln!(
-                "the debugger needs a monospace font;                  pass --font PATH or put one at {DEFAULT_FONT}"
+                "the debugger needs a monospace font; pass --font PATH or put one at {DEFAULT_FONT}"
             );
             return;
         };
 
         let attributes = Window::default_attributes()
-            .with_title("fx-991CN X -- debugger")
+            .with_title(format!("fx-991CN X -- debugger -- {}", session.status()))
             .with_inner_size(winit::dpi::PhysicalSize::new(DEBUG_WIDTH, DEBUG_HEIGHT));
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
                 eprintln!("could not open the debugger window: {err}");
-                self.font = Some(font);
                 return;
             }
         };
@@ -343,7 +335,6 @@ impl App {
             Ok(gpu) => gpu,
             Err(err) => {
                 eprintln!("could not open the debugger's GPU side: {err}");
-                self.font = Some(font);
                 return;
             }
         };
@@ -351,12 +342,12 @@ impl App {
         // window's size and uploaded as one texture.
         let (w, h) = clamp_to_texture(DEBUG_WIDTH, DEBUG_HEIGHT, device);
         let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+        window.request_redraw();
 
         println!("debugger opened -- F7/F8 step, F9 run, F2 breakpoint, Esc closes");
         self.debug = Some(DebugWindow {
             window,
             gpu,
-            session: DebugSession::new(DebuggerUi::with_font(font)),
             cursor: (0.0, 0.0),
             frame_size: (fx991_dbgui::MIN_WIDTH, fx991_dbgui::MIN_HEIGHT),
         });
@@ -367,9 +358,13 @@ impl App {
     /// The session outlives the window so breakpoints and scroll positions
     /// survive a look away, which is why only the window and its GPU side go.
     fn close_debugger(&mut self) {
-        if let Some(mut debug) = self.debug.take() {
-            // The font goes back so a reopened window can draw.
-            self.font = Some(debug.session.take_font());
+        if self.debug.take().is_some() {
+            if let Some(session) = self.debug_session.as_mut() {
+                session.suspend();
+            }
+            if let Some(calc) = self.calculator.as_mut() {
+                calc.machine.throttle.start(Instant::now());
+            }
             println!("debugger closed");
         }
     }
@@ -400,15 +395,13 @@ impl App {
         let Some(calc) = self.calculator.as_mut() else {
             return;
         };
-        let Some(debug) = self.debug.as_mut() else {
+        let (Some(debug), Some(session)) = (self.debug.as_mut(), self.debug_session.as_mut())
+        else {
             return;
         };
         let size = debug.window.inner_size();
         let (width, height) = clamp_to_texture(size.width, size.height, device);
-        let Some(frame) = debug
-            .session
-            .render(&mut calc.machine.emulator, width, height)
-        else {
+        let Some(frame) = session.render(&mut calc.machine.emulator, width, height) else {
             // No font, which `open_debugger` already reported.
             return;
         };
@@ -557,6 +550,7 @@ impl ApplicationHandler for App {
 
         machine.boot();
         machine.throttle.start(Instant::now());
+        window.request_redraw();
         window.set_title(&format!("fx-991CN X  --  {:.2}x", machine.scale()));
         println!(
             "ready at {:.2}x -- left-click presses, right-click latches, +/- zoom, \
@@ -583,62 +577,64 @@ impl ApplicationHandler for App {
             .is_some_and(|debug| debug.window.id() == id);
         if is_debugger {
             self.debug_window_event(event_loop, event);
-        } else {
+        } else if self
+            .calculator
+            .as_ref()
+            .is_some_and(|calc| calc.window.id() == id)
+        {
             self.calculator_window_event(event_loop, event);
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(calc) = self.calculator.as_mut() else {
             return;
         };
 
-        // The debugger holds the machine while it is stopped, and drives it in
-        // slices while it runs.  Either way the calculator's own pacing is left
-        // alone: the two would otherwise both advance the machine.
-        if let Some(debug) = self.debug.as_mut() {
-            if debug.session.state() == debug::RunState::Running {
-                if debug.session.run_slice(&mut calc.machine.emulator) {
-                    // Still going: come back for the next slice immediately.
-                    debug.window.request_redraw();
-                } else {
-                    // The run ended.  A breakpoint or a watch is worth a line on
-                    // stdout as well as in the title: a long run that stops
-                    // somewhere unexpected is exactly when a log helps.
-                    if let Some(reason) = debug.session.stop() {
+        let flow = if let (Some(debug), Some(session)) =
+            (self.debug.as_ref(), self.debug_session.as_mut())
+        {
+            if session.state() == debug::RunState::Running {
+                let running = session.run_slice(&mut calc.machine.emulator);
+                if !running {
+                    if let Some(reason) = session.stop() {
                         println!("stopped: {}", fx991_dbgui::stop_text(reason));
                     }
-                    debug.window.set_title(&format!(
-                        "fx-991CN X -- debugger -- {}",
-                        debug.session.status()
-                    ));
-                    debug.window.request_redraw();
+                    debug
+                        .window
+                        .set_title(&format!("fx-991CN X -- debugger -- {}", session.status()));
                 }
+                debug.window.request_redraw();
             }
-            // The panels show the machine's state, which a run changes; repaint
-            // them so the listing and registers keep up.
-            debug.window.request_redraw();
-            return;
-        }
-
-        // No debugger: pace the emulator to the real hardware's rate, then run
-        // one batch.
-        if let Some(delay) = calc.machine.throttle.next_delay(Instant::now()) {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
+            match session.state() {
+                debug::RunState::Paused => ControlFlow::Wait,
+                debug::RunState::Running => ControlFlow::Poll,
             }
-        }
-        calc.machine.run_batch();
+        } else {
+            let now = Instant::now();
+            if calc
+                .machine
+                .throttle
+                .next_delay(now)
+                .is_none_or(|delay| delay.is_zero())
+            {
+                calc.machine.run_batch();
+            }
+            let now = Instant::now();
+            match calc.machine.throttle.next_delay(now) {
+                Some(delay) if !delay.is_zero() => ControlFlow::WaitUntil(now + delay),
+                _ => ControlFlow::Poll,
+            }
+        };
 
-        // Redraw only when the machine says something visible changed.  The
-        // frame request covers the screen buffer and the key highlights; a
-        // resize is handled by the surface itself.
+        // The LCD and keys can change in either mode, even during a debugger step.
         if calc.machine.emulator.chipset.take_frame_request() {
             calc.window.request_redraw();
             if std::env::var_os("FX991_TRACE_INPUT").is_some() {
                 log_input_state(&mut calc.machine.emulator);
             }
         }
+        event_loop.set_control_flow(flow);
     }
 }
 
@@ -659,7 +655,9 @@ impl App {
                 // window manager's title bar or a scaled display cannot make
                 // clicks land on the wrong key.
                 calc.machine.mouse.set_client_size(size.width, size.height);
+                window.request_redraw();
             }
+            WindowEvent::Occluded(false) => window.request_redraw(),
 
             WindowEvent::CursorMoved { position, .. } => {
                 calc.cursor = (position.x, position.y);
@@ -733,7 +731,11 @@ impl App {
             return;
         }
 
-        let (Some(calc), Some(debug)) = (self.calculator.as_mut(), self.debug.as_mut()) else {
+        let (Some(calc), Some(debug), Some(session)) = (
+            self.calculator.as_mut(),
+            self.debug.as_mut(),
+            self.debug_session.as_mut(),
+        ) else {
             return;
         };
         let window = debug.window.clone();
@@ -741,7 +743,9 @@ impl App {
         match event {
             WindowEvent::Resized(size) => {
                 debug.gpu.resize_surface(size.width, size.height);
+                window.request_redraw();
             }
+            WindowEvent::Occluded(false) => window.request_redraw(),
 
             WindowEvent::CursorMoved { position, .. } => {
                 debug.cursor = (position.x, position.y);
@@ -763,13 +767,8 @@ impl App {
                     return;
                 }
                 let size = window.inner_size();
-                debug
-                    .session
-                    .key(&mut calc.machine.emulator, size.width, size.height, key);
-                window.set_title(&format!(
-                    "fx-991CN X -- debugger -- {}",
-                    debug.session.status()
-                ));
+                session.key(&mut calc.machine.emulator, size.width, size.height, key);
+                window.set_title(&format!("fx-991CN X -- debugger -- {}", session.status()));
                 window.request_redraw();
             }
 
@@ -779,7 +778,7 @@ impl App {
                 }
                 let size = window.inner_size();
                 let (x, y) = debug.cursor;
-                debug.session.click(
+                session.click(
                     &mut calc.machine.emulator,
                     size.width,
                     size.height,
@@ -808,7 +807,7 @@ impl App {
                     return;
                 }
                 let size = window.inner_size();
-                debug.session.key(
+                session.key(
                     &mut calc.machine.emulator,
                     size.width,
                     size.height,

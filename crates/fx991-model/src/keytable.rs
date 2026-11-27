@@ -113,9 +113,6 @@ impl KeyTable {
 
     /// Every name the table knows, including the aliases layered over [`KEYS`].
     ///
-    /// A caller that has to split a string into key names needs this to know how
-    /// long a name can be; taking the bound from the table keeps it right when a
-    /// longer name is added.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.by_name.keys().map(String::as_str)
     }
@@ -160,22 +157,25 @@ impl KeyTable {
         Ok(out)
     }
 
+    /// The longest exact key name or alias at the beginning of `text`.
+    pub fn longest_name_prefix<'a>(&self, text: &'a str) -> Option<&'a str> {
+        self.names()
+            .filter(|name| !name.is_empty() && text.starts_with(name))
+            .map(str::len)
+            .max()
+            .map(|len| &text[..len])
+    }
+
     /// Split `"1+2"` into key names, preferring the longest known name.
     pub fn split_names<'a>(&self, text: &'a str) -> Result<Vec<&'a str>, KeyError> {
-        let mut names: Vec<&str> = self.by_name.keys().map(String::as_str).collect();
-        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-
         let mut out = Vec::new();
         let mut rest = text;
-        'outer: while !rest.is_empty() {
-            for name in &names {
-                if !name.is_empty() && rest.starts_with(name) {
-                    out.push(&rest[..name.len()]);
-                    rest = &rest[name.len()..];
-                    continue 'outer;
-                }
-            }
-            return Err(KeyError::Unparsable(rest.to_string()));
+        while !rest.is_empty() {
+            let name = self
+                .longest_name_prefix(rest)
+                .ok_or_else(|| KeyError::Unparsable(rest.to_string()))?;
+            out.push(name);
+            rest = &rest[name.len()..];
         }
         Ok(out)
     }

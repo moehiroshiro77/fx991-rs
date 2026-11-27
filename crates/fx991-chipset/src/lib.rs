@@ -405,7 +405,20 @@ impl Chipset {
     /// A hook that writes through the bus is allowed (a debugger applying a patch
     /// or a register poke does), but it is the caller's business to keep that
     /// consistent with what the CPU is about to execute.
-    pub fn tick(&mut self, mut pre_execute: Option<PreExecute>) -> TickOutcome {
+    pub fn tick(&mut self, pre_execute: Option<PreExecute>) -> TickOutcome {
+        self.tick_inner(pre_execute, true)
+    }
+
+    /// Tick with a hook that is only called when the CPU can execute an instruction.
+    pub fn tick_with_instruction_hook(&mut self, hook: PreExecute<'_>) -> TickOutcome {
+        self.tick_inner(Some(hook), false)
+    }
+
+    fn tick_inner(
+        &mut self,
+        mut pre_execute: Option<PreExecute>,
+        hook_while_stopped: bool,
+    ) -> TickOutcome {
         // --- for peripheral in peripherals: peripheral.Tick ---------------
         //
         // The peripherals are ticked in the reference order.  The keyboard's
@@ -453,10 +466,12 @@ impl Chipset {
         }
 
         // --- if run_mode == RM_RUN: cpu.Next ------------------------------
-        if let Some(hook) = pre_execute.as_mut() {
-            let pc = self.cpu.regs.physical_pc();
-            if hook(pc, &self.cpu.regs, &mut self.bus) {
-                return TickOutcome::Suppressed;
+        if run_mode == RunMode::Run || hook_while_stopped {
+            if let Some(hook) = pre_execute.as_mut() {
+                let pc = self.cpu.regs.physical_pc();
+                if hook(pc, &self.cpu.regs, &mut self.bus) {
+                    return TickOutcome::Suppressed;
+                }
             }
         }
 
@@ -476,7 +491,8 @@ impl Chipset {
             interrupts: &self.interrupts,
             exception_level,
         };
-        match self.cpu.step(&mut self.bus, &mut sink) {
+        let cpu = &mut self.cpu;
+        match self.bus.with_instruction(|bus| cpu.step(bus, &mut sink)) {
             Some(handler) => TickOutcome::Executed(handler.name()),
             None => TickOutcome::Skipped,
         }
